@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,19 +69,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { Search, Player }
+private enum class Tab { Home, Search, Player }
 
 @Composable
 private fun Home() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var tab by remember { mutableStateOf(Tab.Search) }
+    var tab by remember { mutableStateOf(Tab.Home) }
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
-    var searchNote by remember { mutableStateOf<String?>(null) }
-    var playerNote by remember { mutableStateOf<String?>(null) }
+    var shelves by remember { mutableStateOf<List<Shelf>>(emptyList()) }
+    var loadingHome by remember { mutableStateOf(true) }
+    var note by remember { mutableStateOf<String?>(null) }
     var update by remember { mutableStateOf<Update.Info?>(null) }
     var updatePercent by remember { mutableStateOf<Int?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -89,34 +92,66 @@ private fun Home() {
         if (info != null && Versions.isNewer(info.version, BuildConfig.VERSION_NAME)) update = info
     }
 
+    LaunchedEffect(Unit) {
+        val outcome = withContext(Dispatchers.IO) { runCatching { InnerTube.home() } }
+        loadingHome = false
+        outcome.onSuccess { shelves = it }
+        outcome.onFailure { note = it.message ?: "ما قدرتش نجيب الرئيسية" }
+    }
+
     LaunchedEffect(query) {
         val text = query.trim()
         if (text.length < 2) {
             results = emptyList()
-            searchNote = null
             searching = false
             return@LaunchedEffect
         }
         delay(350)
         searching = true
-        searchNote = null
+        note = null
         val outcome = withContext(Dispatchers.IO) { runCatching { InnerTube.search(text) } }
         searching = false
         outcome.onSuccess { results = it }
         outcome.onFailure {
             results = emptyList()
-            searchNote = it.message ?: "ما قدرتش نقلب"
+            note = it.message ?: "ما قدرتش نقلب"
         }
     }
 
-    val play: (Track) -> Unit = { track ->
+    /** Resolves a song and hands the whole stream chain to the player. */
+    val playTrack: (Track) -> Unit = { track ->
         busy = true
-        playerNote = null
+        note = null
         scope.launch {
-            val outcome = withContext(Dispatchers.IO) { runCatching { InnerTube.audio(track.videoId) } }
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { track to InnerTube.resolve(track.videoId) }
+            }
             busy = false
-            outcome.onSuccess { Playback.start(context, track, it) }
-            outcome.onFailure { playerNote = it.message ?: "ما قدرتش نشغّل" }
+            outcome.onSuccess { (resolved, resolution) -> Playback.start(context, resolved, resolution) }
+            outcome.onFailure { note = it.message ?: "ما قدرتش نشغّل" }
+        }
+    }
+
+    /** A home card: a song plays, a playlist or album plays its first song. */
+    val playCard: (Card) -> Unit = { card ->
+        busy = true
+        note = null
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val track = if (card.videoId != null) {
+                        Track(card.videoId, card.title, card.subtitle, "", card.art)
+                    } else {
+                        val id = card.browseId ?: throw PlaybackRefused("هاد الكارت ما عندوش تشغيل")
+                        InnerTube.songsOf(id).firstOrNull()
+                            ?: throw PlaybackRefused("ما لقيتش شي أغنية فهاد القائمة")
+                    }
+                    track to InnerTube.resolve(track.videoId)
+                }
+            }
+            busy = false
+            outcome.onSuccess { (track, resolution) -> Playback.start(context, track, resolution) }
+            outcome.onFailure { note = it.message ?: "ما قدرتش نشغّل" }
         }
     }
 
@@ -129,7 +164,7 @@ private fun Home() {
                     Update.download(context, info.apkUrl) { percent -> updatePercent = percent }
                 }
                 updatePercent = null
-                if (file != null) Update.install(context, file) else playerNote = "ما قدرتش نحمّل التحديث"
+                if (file != null) Update.install(context, file) else note = "ما قدرتش نحمّل التحديث"
             }
         }
     }
@@ -145,18 +180,21 @@ private fun Home() {
                     style = MaterialTheme.typography.displaySmall,
                     color = MaterialTheme.colorScheme.onBackground
                 )
-                Spacer(Modifier.height(10.dp))
-                TarannumField(query, { query = it }, stringResource(R.string.search_hint))
+                if (tab == Tab.Search) {
+                    Spacer(Modifier.height(10.dp))
+                    TarannumField(query, { query = it }, stringResource(R.string.search_hint))
+                }
                 val pending = update
                 if (pending != null) {
                     Spacer(Modifier.height(10.dp))
                     UpdateRow(pending.version, updatePercent, install)
                 }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
             when (tab) {
-                Tab.Search -> SearchBody(query, results, searching || busy, searchNote ?: playerNote, play)
-                Tab.Player -> PlayerBody(current, playerNote, play)
+                Tab.Home -> HomeBody(shelves, loadingHome, busy, note, playCard)
+                Tab.Search -> SearchBody(query, results, searching || busy, note, playTrack)
+                Tab.Player -> PlayerBody(current, note, context)
             }
         }
         Column(
@@ -166,11 +204,79 @@ private fun Home() {
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (current != null && tab == Tab.Search) {
+            if (current != null && tab != Tab.Player) {
                 MiniPlayer(current) { tab = Tab.Player }
                 Spacer(Modifier.height(8.dp))
             }
             FloatingBar(tab) { tab = it }
+        }
+    }
+}
+
+@Composable
+private fun HomeBody(
+    shelves: List<Shelf>,
+    loading: Boolean,
+    busy: Boolean,
+    note: String?,
+    onCard: (Card) -> Unit
+) {
+    Box(Modifier.fillMaxSize()) {
+        when {
+            loading || busy -> Box(
+                modifier = Modifier.fillMaxSize().padding(bottom = 150.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = Tokens.Red, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+            }
+            shelves.isEmpty() -> Note(note ?: "ما لقيتش شي حاجة فالرئيسية دابا")
+            else -> LazyColumn(contentPadding = PaddingValues(bottom = 160.dp)) {
+                shelves.forEach { shelf ->
+                    item(key = shelf.title) {
+                        Text(
+                            text = shelf.title,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 22.dp, top = 14.dp, bottom = 10.dp)
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(shelf.cards) { card ->
+                                CardItem(card) { onCard(card) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CardItem(card: Card, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier.width(132.dp).clickable { onClick() }
+    ) {
+        Artwork(card.art, 132.dp, 16.dp)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = card.title,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (card.subtitle.isNotEmpty()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = card.subtitle,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -189,16 +295,10 @@ private fun SearchBody(
                 modifier = Modifier.fillMaxSize().padding(bottom = 150.dp),
                 contentAlignment = Alignment.Center
             ) {
-                CircularProgressIndicator(
-                    color = Tokens.Red,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(22.dp)
-                )
+                CircularProgressIndicator(color = Tokens.Red, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
             }
             note != null -> Note(note)
-            results.isEmpty() -> Note(
-                if (query.isBlank()) stringResource(R.string.empty_hint) else null
-            )
+            results.isEmpty() -> Note(if (query.isBlank()) stringResource(R.string.empty_hint) else null)
             else -> LazyColumn(contentPadding = PaddingValues(bottom = 160.dp)) {
                 item {
                     TarannumCard {
@@ -214,12 +314,11 @@ private fun SearchBody(
 }
 
 @Composable
-private fun PlayerBody(track: Track?, note: String?, play: (Track) -> Unit) {
+private fun PlayerBody(track: Track?, note: String?, context: android.content.Context) {
     if (track == null) {
         Note(note ?: stringResource(R.string.nothing_playing))
         return
     }
-    val context = LocalContext.current
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
     var scrub by remember { mutableStateOf<Float?>(null) }
@@ -234,25 +333,50 @@ private fun PlayerBody(track: Track?, note: String?, play: (Track) -> Unit) {
         modifier = Modifier.fillMaxSize().padding(horizontal = 26.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(24.dp))
-        Artwork(track.art, 268.dp, 26.dp)
-        Spacer(Modifier.height(26.dp))
+        Spacer(Modifier.height(18.dp))
+        Artwork(track.art, 236.dp, 26.dp)
+        Spacer(Modifier.height(18.dp))
         Text(
             text = track.title,
-            fontSize = 21.sp,
+            fontSize = 19.sp,
             color = MaterialTheme.colorScheme.onBackground,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(5.dp))
         Text(
             text = track.artist,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        Spacer(Modifier.height(14.dp))
+        // What the player is doing, in one small block: the stream it is on, and the last error.
+        val status = Playback.status
+        val problem = Playback.problem
+        if (status != null) {
+            Text(
+                text = status,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+        if (problem != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = problem,
+                fontSize = 11.sp,
+                color = Tokens.Red,
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(8.dp))
+            Pill("جرّب من جديد", filled = false) { Playback.retry(context) }
+        }
         Spacer(Modifier.weight(1f))
         val fraction = scrub ?: if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
         Slider(
@@ -260,7 +384,7 @@ private fun PlayerBody(track: Track?, note: String?, play: (Track) -> Unit) {
             onValueChange = { scrub = it },
             onValueChangeFinished = {
                 val target = scrub
-                if (target != null && duration > 0L) Playback.player(context).seekTo((target * duration).toLong())
+                if (target != null && duration > 0L) Playback.seekTo(context, (target * duration).toLong())
                 scrub = null
             },
             colors = SliderDefaults.colors(
@@ -273,7 +397,7 @@ private fun PlayerBody(track: Track?, note: String?, play: (Track) -> Unit) {
             Text(formatTime(position), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(formatTime(duration), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
         Box(
             modifier = Modifier
                 .size(72.dp)
@@ -284,11 +408,7 @@ private fun PlayerBody(track: Track?, note: String?, play: (Track) -> Unit) {
         ) {
             if (Playback.playing) PauseIcon(26.dp) else PlayIcon(26.dp)
         }
-        if (note != null) {
-            Spacer(Modifier.height(12.dp))
-            Text(note, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        }
-        Spacer(Modifier.height(96.dp))
+        Spacer(Modifier.height(92.dp))
     }
 }
 
@@ -354,6 +474,7 @@ private fun FloatingBar(tab: Tab, onSelect: (Tab) -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        BarItem("الرئيسية", tab == Tab.Home) { onSelect(Tab.Home) }
         BarItem(stringResource(R.string.tab_search), tab == Tab.Search) { onSelect(Tab.Search) }
         BarItem(stringResource(R.string.tab_player), tab == Tab.Player) { onSelect(Tab.Player) }
     }
@@ -366,7 +487,7 @@ private fun BarItem(label: String, selected: Boolean, onClick: () -> Unit) {
             .clip(RoundedCornerShape(22.dp))
             .background(if (selected) MaterialTheme.colorScheme.surface else Color.Transparent)
             .clickable { onClick() }
-            .padding(horizontal = 22.dp, vertical = 10.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         Text(
             text = label,

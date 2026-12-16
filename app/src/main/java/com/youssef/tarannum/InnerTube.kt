@@ -22,6 +22,18 @@ data class Track(
     val art: String?
 )
 
+/** One card on the home screen: a song, an album or a playlist. */
+data class Card(
+    val title: String,
+    val subtitle: String,
+    val art: String?,
+    val videoId: String?,
+    val browseId: String?
+)
+
+/** One horizontal row of cards. */
+data class Shelf(val title: String, val cards: List<Card>)
+
 /** YouTube refused to play something, with the words it gave. */
 class PlaybackRefused(message: String) : Exception(message)
 
@@ -108,8 +120,11 @@ object InnerTube {
         return songs(post("$ORIGIN/youtubei/v1/search?prettyPrint=false", body, headers))
     }
 
-    /** A playable audio URL, and the client it was resolved for (its user agent matters). */
-    data class Audio(val url: String, val userAgent: String)
+    /** One stream to try: the URL, and the user agent it was resolved for. */
+    data class Candidate(val client: String, val label: String, val url: String, val userAgent: String)
+
+    /** Every stream worth trying, in order, and one line per client saying what it answered. */
+    data class Resolution(val candidates: List<Candidate>, val log: List<String>, val refusal: String?)
 
     private data class Client(
         val name: String,
@@ -140,11 +155,13 @@ object InnerTube {
     )
 
     /**
-     * The audio stream of a song: AAC in MP4 first, which every phone decodes, then Opus, then
-     * the HLS manifest as a last resort.
+     * Every audio stream a song offers, in the order worth trying: each client in turn, AAC in
+     * MP4 before Opus, and the HLS manifest last. The log says what each client answered, so a
+     * refusal is read off the screen instead of guessed at.
      */
-    fun audio(videoId: String): Audio {
-        var reason = "ما لقيتش رابط التشغيل"
+    fun resolve(videoId: String): Resolution {
+        val candidates = ArrayList<Candidate>()
+        val log = ArrayList<String>()
         for (client in listOf(VISIONOS, ANDROID_VR, IOS_PRODUCER)) {
             val visitorId = visitorData()
             val body = buildJsonObject {
@@ -173,26 +190,136 @@ object InnerTube {
                 "X-Goog-Visitor-Id" to visitorId,
                 "Origin" to WATCH
             )
-            val root = post("$WATCH/youtubei/v1/player?prettyPrint=false", body, headers)
-            val status = (root["playabilityStatus"] as? JsonObject)
+            val root = try {
+                post("$WATCH/youtubei/v1/player?prettyPrint=false", body, headers)
+            } catch (error: Exception) {
+                log += client.name + ": " + (error.message ?: "طلب ما مشاش")
+                continue
+            }
+            val status = root["playabilityStatus"] as? JsonObject
             if (status?.get("status").text() != "OK") {
-                reason = status?.get("reason").text() ?: status?.get("status").text() ?: reason
+                val state = status?.get("status").text() ?: "بلا جواب"
+                val reason = status?.get("reason").text()
+                log += client.name + ": " + state + (if (reason != null) " (" + reason + ")" else "")
                 continue
             }
             val streaming = root["streamingData"] as? JsonObject
             val formats = streaming?.get("adaptiveFormats") as? JsonArray ?: JsonArray(emptyList())
             val audio = formats.mapNotNull { it as? JsonObject }
                 .filter { it["mimeType"].text()?.startsWith("audio/") == true }
-            for (itag in listOf("140", "251", "139")) {
-                val match = audio.firstOrNull { it["itag"].text() == itag && it["url"] != null }
-                val url = match?.get("url").text()
-                if (url != null) return Audio(url, client.userAgent)
+            var found = 0
+            for (itag in listOf("140" to "AAC", "251" to "Opus", "139" to "AAC-low")) {
+                val match = audio.firstOrNull { it["itag"].text() == itag.first && it["url"] != null }
+                val url = match?.get("url").text() ?: continue
+                candidates += Candidate(client.name, itag.first + " " + itag.second, url, client.userAgent)
+                found++
             }
             val hls = streaming?.get("hlsManifestUrl").text()
-            if (hls != null) return Audio(hls, client.userAgent)
+            if (hls != null) {
+                candidates += Candidate(client.name, "HLS", hls, client.userAgent)
+                found++
+            }
+            log += client.name + ": OK" + (if (found == 0) " بلا صيغة صوت" else "")
         }
-        throw PlaybackRefused(reason)
+        return Resolution(candidates, log, if (candidates.isEmpty()) log.lastOrNull() else null)
     }
+
+    /** The home screen: the shelves the site shows a visitor who is not signed in. */
+    fun home(): List<Shelf> {
+        val shelves = ArrayList<Shelf>()
+        val seen = HashSet<String>()
+        for (browseId in listOf("FEmusic_home", "FEmusic_charts", "FEmusic_new_releases")) {
+            val root = try {
+                browse(browseId)
+            } catch (error: Exception) {
+                continue
+            }
+            for (shelf in shelvesOf(root)) {
+                if (shelf.cards.isEmpty()) continue
+                if (!seen.add(shelf.title)) continue
+                shelves += shelf
+            }
+        }
+        return shelves
+    }
+
+    /** The songs of a playlist or album page, in the order the page lists them. */
+    fun songsOf(browseId: String): List<Track> = songs(browse(browseId))
+
+    private fun browse(browseId: String): JsonObject {
+        val visitorId = visitorData()
+        val body = buildJsonObject {
+            put("context", buildJsonObject {
+                put("client", buildJsonObject {
+                    put("clientName", "WEB_REMIX")
+                    put("clientVersion", version)
+                    put("platform", "DESKTOP")
+                    put("originalUrl", ORIGIN)
+                    put("visitorData", visitorId)
+                    put("hl", "ar")
+                    put("gl", "MA")
+                })
+            })
+            put("browseId", browseId)
+        }
+        val headers = mapOf(
+            "User-Agent" to webUserAgent,
+            "Origin" to ORIGIN,
+            "X-Origin" to ORIGIN,
+            "Referer" to "$ORIGIN/",
+            "X-YouTube-Client-Name" to "67",
+            "X-YouTube-Client-Version" to version,
+            "X-Goog-Visitor-Id" to visitorId,
+            "Cookie" to CONSENT
+        )
+        return post("$ORIGIN/youtubei/v1/browse?prettyPrint=false", body, headers)
+    }
+
+    /** Every carousel on a browse page, as a titled row of cards. */
+    internal fun shelvesOf(root: JsonObject): List<Shelf> {
+        val shelves = ArrayList<Shelf>()
+        for (shelf in renderers(root, "musicCarouselShelfRenderer")) {
+            val header = (shelf["header"] as? JsonObject)
+                ?.get("musicCarouselShelfBasicHeaderRenderer") as? JsonObject
+            val title = runs(header?.get("title") as? JsonObject).ifEmpty { "مختارات" }
+            val cards = ArrayList<Card>()
+            val items = shelf["contents"] as? JsonArray ?: JsonArray(emptyList())
+            for (item in items) {
+                val object0 = item as? JsonObject ?: continue
+                val two = object0["musicTwoRowItemRenderer"] as? JsonObject
+                if (two != null) {
+                    cardOf(two)?.let { cards += it }
+                    continue
+                }
+                val row = object0["musicResponsiveListItemRenderer"] as? JsonObject
+                if (row != null) {
+                    songs(object0).firstOrNull()?.let { song ->
+                        cards += Card(song.title, song.artist, song.art, song.videoId, null)
+                    }
+                }
+            }
+            shelves += Shelf(title, cards)
+        }
+        return shelves
+    }
+
+    private fun cardOf(two: JsonObject): Card? {
+        val title = runs(two["title"] as? JsonObject)
+        if (title.isEmpty()) return null
+        val renderer = (two["thumbnailRenderer"] as? JsonObject)?.get("musicThumbnailRenderer") as? JsonObject
+        val thumbnails = (renderer?.get("thumbnail") as? JsonObject)?.get("thumbnails") as? JsonArray
+        val art = thumbnails?.mapNotNull { (it as? JsonObject)?.get("url").text() }?.lastOrNull()
+        val navigation = two["navigationEndpoint"] as? JsonObject
+        val videoId = (navigation?.get("watchEndpoint") as? JsonObject)?.get("videoId").text()
+        val browseId = (navigation?.get("browseEndpoint") as? JsonObject)?.get("browseId").text()
+        return Card(title, runs(two["subtitle"] as? JsonObject), art, videoId, browseId)
+    }
+
+    private fun runs(text: JsonObject?): String =
+        (text?.get("runs") as? JsonArray)
+            ?.joinToString(" ") { (it as? JsonObject)?.get("text").text().orEmpty() }
+            ?.trim()
+            .orEmpty()
 
     private fun post(url: String, body: JsonObject, headers: Map<String, String>): JsonObject {
         val builder = Request.Builder()
