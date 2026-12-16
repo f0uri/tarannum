@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ترنّم</string>
+    <string name="search_hint">قلّب على أغنية ولا فنان</string>
+    <string name="tab_search">البحث</string>
+    <string name="tab_player">المشغّل</string>
+    <string name="update_ready">نسخة جديدة</string>
+    <string name="update_action">تحديث</string>
+    <string name="update_downloading">كنحمّل</string>
+    <string name="empty_hint">كتب اسم أغنية ولا فنان، وغادي تبان النتائج هنا.</string>
+    <string name="nothing_playing">ما كاين ما كيتشغّل دابا</string>
+</resources>
