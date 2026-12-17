@@ -211,6 +211,46 @@ fun PauseIcon(iconSize: Dp = 28.dp) {
     }
 }
 
+@Composable
+fun NextIcon(iconSize: Dp = 20.dp) {
+    Canvas(modifier = Modifier.size(iconSize)) {
+        val width = size.width
+        val height = size.height
+        val path = Path().apply {
+            moveTo(width * 0.15f, height * 0.2f)
+            lineTo(width * 0.55f, height * 0.5f)
+            lineTo(width * 0.15f, height * 0.8f)
+            close()
+        }
+        drawPath(path, color = Color.White)
+        drawRect(
+            color = Color.White,
+            topLeft = Offset(width * 0.6f, height * 0.2f),
+            size = Size(width * 0.1f, height * 0.6f)
+        )
+    }
+}
+
+@Composable
+fun PrevIcon(iconSize: Dp = 20.dp) {
+    Canvas(modifier = Modifier.size(iconSize)) {
+        val width = size.width
+        val height = size.height
+        val path = Path().apply {
+            moveTo(width * 0.85f, height * 0.2f)
+            lineTo(width * 0.45f, height * 0.5f)
+            lineTo(width * 0.85f, height * 0.8f)
+            close()
+        }
+        drawPath(path, color = Color.White)
+        drawRect(
+            color = Color.White,
+            topLeft = Offset(width * 0.3f, height * 0.2f),
+            size = Size(width * 0.1f, height * 0.6f)
+        )
+    }
+}
+
 /** Artwork fetched once and kept, so a list does not fetch the same cover again. */
 @Composable
 fun Artwork(url: String?, size: Dp, corner: Dp = 10.dp) {

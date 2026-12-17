@@ -34,6 +34,12 @@ data class Card(
 /** One horizontal row of cards. */
 data class Shelf(val title: String, val cards: List<Card>)
 
+/** A mood or genre on the explore page: its name and the params that open it. */
+data class Category(val title: String, val params: String)
+
+/** A page of results and the token that asks for the next one. */
+data class Page(val tracks: List<Track>, val continuation: String?)
+
 /** YouTube refused to play something, with the words it gave. */
 class PlaybackRefused(message: String) : Exception(message)
 
@@ -90,7 +96,7 @@ object InnerTube {
     }
 
     /** The first page of songs for a query, in the order the site lists them. */
-    fun search(query: String): List<Track> {
+    fun search(query: String): Page {
         val visitorId = visitorData()
         val body = buildJsonObject {
             put("context", buildJsonObject {
@@ -117,7 +123,65 @@ object InnerTube {
             "X-Goog-Visitor-Id" to visitorId,
             "Cookie" to CONSENT
         )
-        return songs(post("$ORIGIN/youtubei/v1/search?prettyPrint=false", body, headers))
+        val root = post("$ORIGIN/youtubei/v1/search?prettyPrint=false", body, headers)
+        return Page(songs(root), nextToken(root, "nextContinuationData"))
+    }
+
+    /** The next page of the same search. */
+    fun searchMore(continuation: String): Page {
+        val root = post("$ORIGIN/youtubei/v1/search?prettyPrint=false", continuationBody(continuation), webHeaders(visitorData()))
+        return Page(songs(root), nextToken(root, "nextContinuationData"))
+    }
+
+    /**
+     * The radio of a song: the queue YouTube builds around it, fifty tracks at a time and
+     * endless after that, with no account.
+     */
+    fun radio(videoId: String): Page {
+        val visitorId = visitorData()
+        val body = buildJsonObject {
+            put("context", context(visitorId))
+            put("playlistId", "RDAMVM" + videoId)
+            put("isAudioOnly", true)
+        }
+        val root = post("$ORIGIN/youtubei/v1/next?prettyPrint=false", body, webHeaders(visitorId))
+        return Page(queueTracks(root), nextToken(root, "nextRadioContinuationData"))
+    }
+
+    /** More of a radio already playing. */
+    fun radioMore(continuation: String): Page {
+        val root = post("$ORIGIN/youtubei/v1/next?prettyPrint=false", continuationBody(continuation), webHeaders(visitorData()))
+        return Page(queueTracks(root), nextToken(root, "nextRadioContinuationData"))
+    }
+
+    /** The moods and genres the explore page offers, each with the params that opens it. */
+    fun categories(): List<Category> {
+        val visitorId = visitorData()
+        val body = buildJsonObject {
+            put("context", context(visitorId))
+            put("browseId", "FEmusic_moods_and_genres")
+        }
+        val root = post("$ORIGIN/youtubei/v1/browse?prettyPrint=false", body, webHeaders(visitorId))
+        val found = ArrayList<Category>()
+        for (button in renderers(root, "musicNavigationButtonRenderer")) {
+            val title = runs(button["buttonText"] as? JsonObject)
+            val params = ((button["clickCommand"] as? JsonObject)
+                ?.get("browseEndpoint") as? JsonObject)?.get("params").text()
+            if (title.isNotEmpty() && params != null) found += Category(title, params)
+        }
+        return found
+    }
+
+    /** One mood or genre page: its shelves. */
+    fun category(params: String): List<Shelf> {
+        val visitorId = visitorData()
+        val body = buildJsonObject {
+            put("context", context(visitorId))
+            put("browseId", "FEmusic_moods_and_genres_category")
+            put("params", params)
+        }
+        val root = post("$ORIGIN/youtubei/v1/browse?prettyPrint=false", body, webHeaders(visitorId))
+        return shelvesOf(root)
     }
 
     /** One stream to try: the URL, and the user agent it was resolved for. */
@@ -228,7 +292,9 @@ object InnerTube {
     fun home(): List<Shelf> {
         val shelves = ArrayList<Shelf>()
         val seen = HashSet<String>()
-        for (browseId in listOf("FEmusic_home", "FEmusic_charts", "FEmusic_new_releases")) {
+        // Home shows a different second shelf on every ask, so three asks are worth more than
+        // one; explore adds the rows home does not carry.
+        for (browseId in listOf("FEmusic_home", "FEmusic_home", "FEmusic_home", "FEmusic_explore")) {
             val root = try {
                 browse(browseId)
             } catch (error: Exception) {
@@ -245,6 +311,75 @@ object InnerTube {
 
     /** The songs of a playlist or album page, in the order the page lists them. */
     fun songsOf(browseId: String): List<Track> = songs(browse(browseId))
+
+    private fun context(visitorId: String): JsonObject = buildJsonObject {
+        put("client", buildJsonObject {
+            put("clientName", "WEB_REMIX")
+            put("clientVersion", version)
+            put("platform", "DESKTOP")
+            put("originalUrl", ORIGIN)
+            put("visitorData", visitorId)
+            put("hl", "ar")
+            put("gl", "MA")
+        })
+    }
+
+    private fun webHeaders(visitorId: String): Map<String, String> = mapOf(
+        "User-Agent" to webUserAgent,
+        "Origin" to ORIGIN,
+        "X-Origin" to ORIGIN,
+        "Referer" to "$ORIGIN/",
+        "X-YouTube-Client-Name" to "67",
+        "X-YouTube-Client-Version" to version,
+        "X-Goog-Visitor-Id" to visitorId,
+        "Cookie" to CONSENT
+    )
+
+    private fun continuationBody(continuation: String): JsonObject = buildJsonObject {
+        put("context", context(visitorData()))
+        put("continuation", continuation)
+    }
+
+    /** The queue a radio or playlist panel came back with. */
+    private fun queueTracks(root: JsonObject): List<Track> {
+        val found = ArrayList<Track>()
+        for (item in renderers(root, "playlistPanelVideoRenderer")) {
+            val track = queueTrack(item) ?: continue
+            found += track
+        }
+        if (found.isNotEmpty()) return found
+        // A playlist panel that wraps its items.
+        for (wrapper in renderers(root, "playlistPanelVideoWrapperRenderer")) {
+            for (item in renderers(wrapper, "playlistPanelVideoRenderer")) {
+                val track = queueTrack(item) ?: continue
+                found += track
+            }
+        }
+        return found
+    }
+
+    private fun queueTrack(item: JsonObject): Track? {
+        val id = item["videoId"].text() ?: return null
+        val title = runs(item["title"] as? JsonObject)
+        if (title.isEmpty()) return null
+        val artist = runs(item["longBylineText"] as? JsonObject)
+            .ifEmpty { runs(item["shortBylineText"] as? JsonObject) }
+        val duration = runs(item["lengthText"] as? JsonObject)
+        val thumbnails = (item["thumbnail"] as? JsonObject)?.get("thumbnails") as? JsonArray
+        val art = thumbnails?.mapNotNull { (it as? JsonObject)?.get("url").text() }?.lastOrNull()
+        return Track(id, title, artist, duration, art)
+    }
+
+    /** For the unit tests: the queue a panel answer carries. */
+    internal fun queueTracksForTest(root: JsonObject): List<Track> = queueTracks(root)
+
+    /** The first token of `key` anywhere in an answer. */
+    internal fun nextToken(root: JsonObject, key: String): String? {
+        for (block in renderers(root, key)) {
+            block["continuation"].text()?.let { return it }
+        }
+        return null
+    }
 
     private fun browse(browseId: String): JsonObject {
         val visitorId = visitorData()
